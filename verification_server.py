@@ -7,7 +7,7 @@ import logging
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +41,29 @@ TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "true").lower() in {
 
 # Number of prior matching records inspected per verification.
 MATCH_LIMIT = max(5, min(int(os.getenv("MATCH_LIMIT", "40")), 100))
+
+# ------------------------------------------------------------
+# Shared-IP (CGNAT) handling
+# ------------------------------------------------------------
+# Mobile carriers such as Vodafone Idea (Vi) put thousands of unrelated
+# subscribers behind ONE public IP (carrier-grade NAT). Treating "same IP" as a
+# link between accounts wrongly flags every Vi user as soon as one Vi user was
+# ever banned/verified from that IP. IPs recognised as shared are therefore
+# ignored for same-IP review / same-IP auto-ban. Device-fingerprint matching is
+# unaffected.
+#
+# Vi ASNs: AS38266 (Vodafone India), AS55410 (Vodafone Idea), AS45271 (Idea Cellular)
+def _csv_env(name: str, default: str):
+    return [x.strip().lower() for x in os.getenv(name, default).split(",") if x.strip()]
+
+SHARED_IP_ASNS = set(_csv_env("SHARED_IP_ASNS", "38266,55410,45271"))
+SHARED_IP_ORG_KEYWORDS = _csv_env(
+    "SHARED_IP_ORG_KEYWORDS", "vodafone,idea cellular,vodafone idea"
+)
+# Auto-detect: if this many DIFFERENT Telegram IDs verified from one IP within the
+# window, it is a shared (NAT) IP no matter which ISP it belongs to. 0 disables.
+SHARED_IP_MIN_USERS = int(os.getenv("SHARED_IP_MIN_USERS", "4"))
+SHARED_IP_WINDOW_DAYS = int(os.getenv("SHARED_IP_WINDOW_DAYS", "30"))
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is required.")
@@ -445,22 +468,61 @@ def approximate_ip_location(ip: str):
     except Exception as e:
         logger.info("IP location lookup failed for %s: %s", ip, e)
 
-    try:
-        ip_geo_cache.update_one(
-            {"ip": ip},
-            {
-                "$set": {
-                    "ip": ip,
-                    **result,
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            },
-            upsert=True,
-        )
-    except Exception:
-        pass
+    # Only cache successful lookups. Caching a failed (all-None) result would
+    # permanently hide the ASN/ISP of that IP.
+    if result.get("country_code") or result.get("asn") or result.get("org"):
+        try:
+            ip_geo_cache.update_one(
+                {"ip": ip},
+                {
+                    "$set": {
+                        "ip": ip,
+                        **result,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                },
+                upsert=True,
+            )
+        except Exception:
+            pass
 
     return result
+
+
+def is_shared_ip(ip: str, geo: dict, current_user_id: int):
+    """Return (True, reason) when `ip` is a shared/CGNAT address such as Vi mobile data.
+
+    Same-IP is meaningless as an account-linking signal for these addresses.
+    """
+    if not ip:
+        return False, None
+
+    geo = geo or {}
+    asn = str(geo.get("asn") or "").lower().replace("as", "").strip()
+    if asn and asn in SHARED_IP_ASNS:
+        return True, f"shared carrier ASN {asn}"
+
+    org = str(geo.get("org") or "").lower()
+    if org and any(k in org for k in SHARED_IP_ORG_KEYWORDS):
+        return True, f"shared carrier network ({geo.get('org')})"
+
+    if SHARED_IP_MIN_USERS > 0:
+        try:
+            since = datetime.now(timezone.utc) - timedelta(days=SHARED_IP_WINDOW_DAYS)
+            users = verification_events.distinct(
+                "telegram_user_id",
+                {
+                    "ip": ip,
+                    "telegram_user_id": {"$ne": int(current_user_id)},
+                    "created_at": {"$gte": since},
+                },
+            )
+            if len(users) + 1 >= SHARED_IP_MIN_USERS:
+                return True, f"{len(users) + 1} different accounts seen on this IP"
+        except Exception as e:
+            logger.warning("Shared-IP check failed for %s: %s", ip, e)
+
+    return False, None
 
 
 def location_text(doc: dict):
@@ -491,19 +553,16 @@ def candidate_matches(current_user_id: int, fingerprint: str, ip: str):
     """
     Pull only exact fingerprint/IP candidates. We do not auto-ban from IP alone.
     """
-    clauses = []
-    if fingerprint:
-        clauses.append({"fingerprint": fingerprint})
-    if ip:
-        clauses.append({"ip": ip})
-
-    if not clauses:
+    # Only the device fingerprint can link accounts (see banned_matches_for_current_user).
+    # Do NOT also pull rows by IP: on a shared/CGNAT IP (Vi) hundreds of unrelated
+    # rows match and push the real fingerprint match out of the MATCH_LIMIT window.
+    if not fingerprint:
         return []
 
     cursor = verification_events.find(
         {
             "telegram_user_id": {"$ne": current_user_id},
-            "$or": clauses,
+            "fingerprint": fingerprint,
         }
     ).sort("created_at", DESCENDING).limit(MATCH_LIMIT)
 
@@ -1100,8 +1159,16 @@ def verify_api():
     # ON  -> auto-ban only when at least one historical ID on this exact IP is
     #        currently banned in THIS SAME target group.
     # OFF -> every same-IP match stays pending for manual owner review.
-    ip_matches = same_ip_matches_for_current_user(telegram_user_id, ip)
-    banned_ip_matches = banned_same_ip_matches_for_current_user(telegram_user_id, ip, target_group_id)
+    ip_shared, ip_shared_reason = is_shared_ip(ip, geo, telegram_user_id)
+    if ip_shared:
+        # Shared/CGNAT IP (e.g. Vi): same IP says nothing about who the user is.
+        ip_matches = []
+        banned_ip_matches = []
+        current_doc["ip_shared"] = True
+        current_doc["ip_shared_reason"] = ip_shared_reason
+    else:
+        ip_matches = same_ip_matches_for_current_user(telegram_user_id, ip)
+        banned_ip_matches = banned_same_ip_matches_for_current_user(telegram_user_id, ip, target_group_id)
     if banned_ip_matches and same_ip_autoban_enabled():
         decline_result, ban_result = decline_and_ban_user(target_group_id, telegram_user_id)
         current_doc["decision"] = "auto_banned_same_ip_banned_link"
