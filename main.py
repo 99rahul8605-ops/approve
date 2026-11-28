@@ -31,6 +31,11 @@ MONGO_DB_NAME = (os.getenv("MONGO_DB_NAME") or "afk_db").strip() or "afk_db"
 OWNER_ID = int((os.getenv("OWNER_ID") or "0").strip())
 VERIFY_URL = (os.getenv("VERIFY_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 VERIFICATION_REMINDER_SECONDS = int((os.getenv("VERIFICATION_REMINDER_SECONDS") or "240").strip())
+# After the first reminder, keep re-sending every VERIFICATION_REMINDER_INTERVAL_SECONDS
+# (default 600s = 10 min) for as long as the user stays unverified ("status": "pending").
+# Reminders stop automatically the moment the user verifies, gets banned, or the
+# request is otherwise resolved, since the loop only ever queries status=="pending".
+VERIFICATION_REMINDER_INTERVAL_SECONDS = int((os.getenv("VERIFICATION_REMINDER_INTERVAL_SECONDS") or "600").strip())
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is required")
@@ -321,39 +326,71 @@ async def send_verification_reminder(pending: dict) -> bool:
 
 
 async def verification_reminder_loop():
-    """Persistently send one reminder before the temporary DM window expires."""
+    """Keep sending a reminder every VERIFICATION_REMINDER_INTERVAL_SECONDS until the
+    user verifies (or the request is otherwise resolved), not just once.
+
+    - First reminder goes out VERIFICATION_REMINDER_SECONDS after the join request.
+    - Every reminder after that is spaced VERIFICATION_REMINDER_INTERVAL_SECONDS apart.
+    - A record stops being picked up automatically as soon as its status is no
+      longer "pending" (verified / banned / manual review / left, etc.), so this
+      never spams someone who has already completed verification.
+    """
     while True:
         try:
-            cutoff = datetime.now() - timedelta(seconds=VERIFICATION_REMINDER_SECONDS)
+            now = datetime.now()
+            first_cutoff = now - timedelta(seconds=VERIFICATION_REMINDER_SECONDS)
+            repeat_cutoff = now - timedelta(seconds=VERIFICATION_REMINDER_INTERVAL_SECONDS)
+
             cursor = verification_pending.find({
                 "status": "pending",
-                "requested_at": {"$lte": cutoff},
-                "reminder_attempted": {"$ne": True},
+                "$or": [
+                    # Never reminded yet -> due after the initial delay.
+                    {"reminder_sent_at": {"$exists": False}, "requested_at": {"$lte": first_cutoff}},
+                    {"reminder_sent_at": None, "requested_at": {"$lte": first_cutoff}},
+                    # Already reminded at least once -> due again after the repeat interval.
+                    {"reminder_sent_at": {"$lte": repeat_cutoff}},
+                ],
             }).sort("requested_at", 1).limit(100)
 
             async for pending in cursor:
-                # Claim the reminder atomically so multiple loop iterations or
-                # duplicate workers do not send it twice.
+                # Claim this round atomically so multiple loop iterations or
+                # duplicate workers do not send the same reminder twice. Reusing
+                # the same due-condition in the filter means only one worker can
+                # win the claim for this round.
                 claim = await verification_pending.update_one(
                     {
                         "_id": pending["_id"],
                         "status": "pending",
-                        "reminder_attempted": {"$ne": True},
+                        "$or": [
+                            {"reminder_sent_at": {"$exists": False}, "requested_at": {"$lte": first_cutoff}},
+                            {"reminder_sent_at": None, "requested_at": {"$lte": first_cutoff}},
+                            {"reminder_sent_at": {"$lte": repeat_cutoff}},
+                        ],
                     },
-                    {"$set": {
-                        "reminder_attempted": True,
-                        "reminder_attempted_at": datetime.now(),
-                    }},
+                    {
+                        "$set": {
+                            "reminder_attempted": True,
+                            "reminder_attempted_at": now,
+                            # Push the due time forward immediately so a slow send
+                            # (or a crash mid-send) can't cause a double-claim; this
+                            # gets overwritten with the real timestamp right after.
+                            "reminder_sent_at": now,
+                        },
+                        "$inc": {"reminder_count": 1},
+                    },
                 )
                 if claim.modified_count == 0:
                     continue
 
                 sent = await send_verification_reminder(pending)
+                # Whether this attempt succeeded or not, reminder_sent_at marks when the
+                # NEXT attempt is due (now + interval), so failed sends retry on the same
+                # 10-minute cadence instead of being hammered every loop tick.
                 await verification_pending.update_one(
                     {"_id": pending["_id"]},
                     {"$set": {
                         "reminder_sent": bool(sent),
-                        "reminder_sent_at": datetime.now() if sent else None,
+                        "reminder_sent_at": datetime.now(),
                     }},
                 )
         except asyncio.CancelledError:
@@ -904,6 +941,7 @@ async def on_join_request(_, join_request):
                 "user_chat_id": int(getattr(join_request, "user_chat_id", 0) or 0) or None,
                 "reminder_attempted": False,
                 "reminder_sent": False,
+                "reminder_count": 0,
                 "group_verify_prompt_sent": False,
                 "muted_unverified": False,
             },
@@ -916,6 +954,8 @@ async def on_join_request(_, join_request):
                 "approval_error": "",
                 "unmuted_at": "",
                 "same_ip_user_ids": "",
+                "reminder_sent_at": "",
+                "reminder_attempted_at": "",
             },
         },
         upsert=True,
