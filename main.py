@@ -275,11 +275,10 @@ async def send_verification_reminder(pending: dict) -> bool:
     group_name = pending.get("group_title") or await get_group_name(group_id)
     url = verification_url(group_id)
     text = (
-        "⏰ Verification Reminder\n\n"
-        f"Group: {group_name}\n\n"
-        "You have not completed your verification yet.\n"
-        "Verification is compulsory to be approved in this group.\n\n"
-        "Tap the button below to verify now."
+        f"👋 Hey! Just a quick nudge — your join request for {group_name} "
+        "is still waiting on verification.\n\n"
+        "It only takes a few seconds. Tap below whenever you're ready and "
+        "you'll be in 🎉"
     )
     button_text = f"✅ Verify for {group_name}"[:64]
 
@@ -1340,6 +1339,15 @@ async def manual_ip_review(_, query: CallbackQuery):
         new_status = "approved_manual_ip_review"
         action_name = "manual_approve_same_ip"
         result_text = "✅ Manually approved after network review." + (" User unmuted." if unmuted else "")
+
+        group_name = pending.get("group_title") or await get_group_name(gid)
+        try:
+            await bot.send_message(
+                uid,
+                f"🎉 You're verified!\n\nYour join request for {group_name} has been approved. Welcome aboard!",
+            )
+        except Exception as e:
+            logger.info("Verified DM (manual review) not delivered to %s: %s", uid, e)
     else:
         try:
             try:

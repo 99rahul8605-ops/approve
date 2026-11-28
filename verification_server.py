@@ -709,6 +709,46 @@ def short_fp(fp: str):
     return f"{fp[:12]}…{fp[-8:]}" if len(fp) > 24 else fp
 
 
+def notify_user_verified(user_id: int, user_chat_id, group_name: str, approved: bool) -> bool:
+    """Best-effort DM straight to the user confirming their verification result.
+
+    Tries the temporary join-request chat first (works even if the user has
+    never messaged the bot, but only for a few minutes after the join
+    request), then falls back to a normal DM (works only if the user has
+    started a chat with the bot at some point). Never raises — a failed
+    confirmation DM must never break the verification response itself.
+    """
+    if approved:
+        text = (
+            "🎉 You're verified!\n\n"
+            f"Your join request for {group_name} has been approved. "
+            "Welcome aboard!"
+        )
+    else:
+        text = (
+            "✅ Verification completed!\n\n"
+            f"You're verified for {group_name}. Your join request is now "
+            "waiting on final approval — hang tight, it won't be long."
+        )
+
+    if user_chat_id:
+        try:
+            result = telegram_api("sendMessage", {"chat_id": int(user_chat_id), "text": text})
+            if result.get("ok"):
+                return True
+        except Exception as e:
+            logger.warning("Verified DM via temp chat failed for %s: %s", user_id, e)
+
+    try:
+        result = telegram_api("sendMessage", {"chat_id": int(user_id), "text": text})
+        if result.get("ok"):
+            return True
+        logger.info("Verified DM not delivered to %s: %s", user_id, result.get("description"))
+    except Exception as e:
+        logger.warning("Verified DM failed for %s: %s", user_id, e)
+    return False
+
+
 def notify_high_risk(current_doc: dict, match: dict, ban_results: list):
     old = match["old_event"]
 
@@ -1078,6 +1118,14 @@ def verify_api():
             upsert=True,
         )
 
+        try:
+            notify_user_verified(
+                telegram_user_id, pending_doc.get("user_chat_id"),
+                get_group_title(target_group_id), access_restored,
+            )
+        except Exception as e:
+            logger.warning("Verified DM (exception path) failed for %s: %s", telegram_user_id, e)
+
         if access_restored:
             return jsonify({
                 "ok": True,
@@ -1333,6 +1381,14 @@ def verify_api():
         "unmute_error": unmute_result.get("description"),
         "created_at": datetime.now(timezone.utc),
     })
+
+    try:
+        notify_user_verified(
+            telegram_user_id, pending_doc.get("user_chat_id"),
+            get_group_title(target_group_id), access_restored,
+        )
+    except Exception as e:
+        logger.warning("Verified DM failed for %s: %s", telegram_user_id, e)
 
     return jsonify({
         "ok": True,
