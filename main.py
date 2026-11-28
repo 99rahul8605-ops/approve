@@ -419,7 +419,8 @@ def help_text(is_owner: bool) -> str:
             "• `/addexception <user_id>` — Add anti-fraud exception\n"
             "• `/removeexception <user_id>` — Remove exception\n"
             "• `/verifyexceptions` — List exceptions\n"
-            "• `/info <user_id>` — View Telegram + verification/device details\n\n"
+            "• `/info <user_id>` — View Telegram + verification/device details\n"
+            "• `/stats` — Verification counts, overall and per group\n\n"
             "Exception users are not restricted by the group message guard; verification can still be completed normally."
         )
     return text
@@ -812,6 +813,113 @@ async def user_info_cmd(_, message: Message):
             )
 
     await _send_html_chunks(message, "\n".join(lines))
+
+
+_STATS_BUCKET_LABELS = {
+    "verified": "✅ Verified",
+    "pending": "🕒 Pending",
+    "review": "🔍 Manual review",
+    "banned": "🚫 Banned",
+    "left": "🔁 Left (re-verify needed)",
+    "other": "❔ Other",
+}
+_STATS_BUCKET_ORDER = ["verified", "pending", "review", "banned", "left", "other"]
+
+
+def _stats_bucket(status) -> str:
+    """Map a verification_pending.status value to a human-facing bucket.
+
+    Mirrors the exact classification already used elsewhere in the bot
+    (see VERIFIED_PENDING_STATUSES and the banned/auto_banned prefix check
+    in the leave-handler) so /stats always agrees with the rest of the bot.
+    """
+    status = str(status or "pending")
+    if status == "pending":
+        return "pending"
+    if status == "manual_review_ip":
+        return "review"
+    if status in VERIFIED_PENDING_STATUSES:
+        return "verified"
+    if status.startswith("banned") or status.startswith("auto_banned"):
+        return "banned"
+    if status == "left_requires_reverification":
+        return "left"
+    return "other"
+
+
+@bot.on_message(filters.command("stats") & filters.user(OWNER_ID))
+async def stats_cmd(_, message: Message):
+    """Owner-only: verification counts overall and broken down per group."""
+    now = datetime.now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    rows = await verification_pending.aggregate([
+        {"$group": {"_id": {"group_id": "$group_id", "status": "$status"}, "count": {"$sum": 1}}}
+    ]).to_list(length=10000)
+
+    totals = {b: 0 for b in _STATS_BUCKET_ORDER}
+    per_group: dict = {}
+
+    for row in rows:
+        rid = row.get("_id") or {}
+        gid = int(rid.get("group_id") or 0)
+        count = int(row.get("count") or 0)
+        b = _stats_bucket(rid.get("status"))
+        totals[b] = totals.get(b, 0) + count
+        per_group.setdefault(gid, {x: 0 for x in _STATS_BUCKET_ORDER})
+        per_group[gid][b] = per_group[gid].get(b, 0) + count
+
+    grand_total = sum(totals.values())
+
+    # "Today" is independent of current status bucket (e.g. a user verified today
+    # may since have been banned) — these use requested_at / verified_at directly.
+    new_today = await verification_pending.count_documents({"requested_at": {"$gte": today_start}})
+    verified_today = await verification_pending.count_documents({
+        "status": {"$in": sorted(VERIFIED_PENDING_STATUSES)},
+        "verified_at": {"$gte": today_start},
+    })
+    banned_today = await verification_pending.count_documents({
+        "$or": [{"status": {"$regex": "^banned"}}, {"status": {"$regex": "^auto_banned"}}],
+        "verified_at": {"$gte": today_start},
+    })
+
+    lines = ["📊 <b>Verification Stats</b>", "", "<b>Overall</b>"]
+    for b in _STATS_BUCKET_ORDER:
+        if b == "other" and totals[b] == 0:
+            continue
+        lines.append(f"{_STATS_BUCKET_LABELS[b]}: <b>{totals[b]}</b>")
+    lines.append(f"📦 Total requests: <b>{grand_total}</b>")
+
+    lines += [
+        "",
+        "<b>Today</b>",
+        f"🆕 New join requests: <b>{new_today}</b>",
+        f"✅ Verified: <b>{verified_today}</b>",
+        f"🚫 Banned: <b>{banned_today}</b>",
+    ]
+
+    if per_group:
+        group_docs = await verification_groups.find({}).to_list(length=500)
+        title_by_id = {
+            int(g["chat_id"]): (g.get("title") or str(g["chat_id"]))
+            for g in group_docs if g.get("chat_id") is not None
+        }
+
+        lines += ["", "<b>By Group</b>"]
+        for gid, counts in sorted(per_group.items(), key=lambda kv: -sum(kv[1].values())):
+            title = title_by_id.get(gid, str(gid) if gid else "Unknown group")
+            total_g = sum(counts.values())
+            parts = [
+                f"{_STATS_BUCKET_LABELS[b].split(' ', 1)[1]}: {counts[b]}"
+                for b in ("verified", "pending", "review", "banned", "left")
+                if counts.get(b)
+            ]
+            lines.append(f"\n🏷️ <b>{html.escape(title)}</b> (<code>{gid}</code>) — {total_g} total")
+            lines.append(f"   {' | '.join(parts) if parts else 'no records'}")
+    else:
+        lines += ["", "No verification records yet."]
+
+    await message.reply_text("\n".join(lines), parse_mode=enums.ParseMode.HTML)
 
 
 @bot.on_message(filters.command("addexception") & filters.user(OWNER_ID))

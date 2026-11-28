@@ -9,6 +9,11 @@ MONGO_DB_NAME=afk_db
 VERIFY_URL=
 AUTO_BAN_HIGH_RISK=true
 TRUST_PROXY_HEADERS=true
+# Shared-IP (CGNAT) handling - Vi / Vodafone Idea etc. (defaults shown)
+SHARED_IP_ASNS=38266,55410,45271
+SHARED_IP_ORG_KEYWORDS=vodafone,idea cellular,vodafone idea
+SHARED_IP_MIN_USERS=4
+SHARED_IP_WINDOW_DAYS=30
 # First reminder sent this many seconds after join request (default 240 = 4 min)
 VERIFICATION_REMINDER_SECONDS=240
 # After that, repeat the reminder every N seconds until the user verifies (default 600 = 10 min)
