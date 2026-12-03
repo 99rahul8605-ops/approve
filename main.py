@@ -84,6 +84,13 @@ async def add_verification_group(chat_id: int, title: str):
     )
 
 
+async def set_instant_approval(chat_id: int, enabled: bool):
+    await verification_groups.update_one(
+        {"chat_id": int(chat_id)},
+        {"$set": {"instant_approval": bool(enabled)}},
+    )
+
+
 async def remove_verification_group(chat_id: int):
     await verification_groups.delete_one({"chat_id": int(chat_id)})
     await verification_pending.delete_many({"group_id": int(chat_id), "status": "pending"})
@@ -419,7 +426,8 @@ def help_text(is_owner: bool) -> str:
             "• `/removeexception <user_id>` — Remove exception\n"
             "• `/verifyexceptions` — List exceptions\n"
             "• `/info <user_id>` — View Telegram + verification/device details\n"
-            "• `/stats` — Verification counts, overall and per group\n\n"
+            "• `/stats` — Verification counts, overall and per group\n"
+            "• `/instantapprove` — Toggle instant approval for a group\n\n"
             "Exception users are not restricted by the group message guard; verification can still be completed normally."
         )
     return text
@@ -512,8 +520,82 @@ async def list_groups_cmd(_, message: Message):
         return
     lines = ["🔐 **Verification Groups**", ""]
     for i, row in enumerate(rows, 1):
-        lines.append(f"{i}. **{row.get('title') or row['chat_id']}** — `{row['chat_id']}`")
+        flag = " ⚡ instant" if row.get("instant_approval") else ""
+        lines.append(f"{i}. **{row.get('title') or row['chat_id']}** — `{row['chat_id']}`{flag}")
     await message.reply_text("\n".join(lines))
+
+
+def _instant_approval_text(group_doc: dict) -> str:
+    enabled = bool(group_doc.get("instant_approval"))
+    title = group_doc.get("title") or group_doc["chat_id"]
+    return (
+        "⚡ **Instant Approval Mode**\n\n"
+        f"Group: **{title}**\n"
+        f"Status: **{'🟢 ON' if enabled else '🔴 OFF'}**\n\n"
+        "ON → join requests are approved immediately, no mute/restriction applied. "
+        "Until they verify, any message they send is deleted (with a one-time "
+        "verify-button prompt), and DM reminders keep going every "
+        f"{VERIFICATION_REMINDER_INTERVAL_SECONDS // 60} min.\n"
+        "OFF → the normal flow: approval only happens after the user verifies "
+        "(and unverified members are muted if they try to chat before that)."
+    )
+
+
+async def _resolve_instant_approval_group(message: Message):
+    if message.chat.type in (enums.ChatType.GROUP, enums.ChatType.SUPERGROUP):
+        gid = int(message.chat.id)
+    elif len(message.command) > 1:
+        try:
+            gid = int(message.command[1])
+        except Exception:
+            gid = None
+    else:
+        gid = None
+    if gid is None:
+        return None
+    return await verification_groups.find_one({"chat_id": gid})
+
+
+@bot.on_message(filters.command(["instantapprove", "instantapproval"]) & filters.user(OWNER_ID))
+async def instant_approval_cmd(_, message: Message):
+    group = await _resolve_instant_approval_group(message)
+    if not group:
+        await message.reply_text(
+            "Use `/instantapprove` inside a verification group, or "
+            "`/instantapprove <group_id>` in DM. The group must already be "
+            "added with /addverifygroup."
+        )
+        return
+    await message.reply_text(
+        _instant_approval_text(group),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Turn ON", callback_data=f"instapp:{group['chat_id']}:on"),
+            InlineKeyboardButton("❌ Turn OFF", callback_data=f"instapp:{group['chat_id']}:off"),
+        ]]),
+    )
+
+
+@bot.on_callback_query(filters.regex(r"^instapp:(-?\d+):(on|off)$"))
+async def instant_approval_toggle(_, query: CallbackQuery):
+    if not owner_only(query.from_user.id if query.from_user else 0):
+        await query.answer("Owner only.", show_alert=True)
+        return
+    m = re.match(r"^instapp:(-?\d+):(on|off)$", query.data or "")
+    gid, action = int(m.group(1)), m.group(2)
+    group = await verification_groups.find_one({"chat_id": gid})
+    if not group:
+        await query.answer("Group not found.", show_alert=True)
+        return
+    await set_instant_approval(gid, action == "on")
+    group["instant_approval"] = (action == "on")
+    await query.message.edit_text(
+        _instant_approval_text(group),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Turn ON", callback_data=f"instapp:{gid}:on"),
+            InlineKeyboardButton("❌ Turn OFF", callback_data=f"instapp:{gid}:off"),
+        ]]),
+    )
+    await query.answer("Updated.")
 
 
 @bot.on_message(filters.command(["ipban", "ipautoban"]) & filters.user(OWNER_ID))
@@ -789,8 +871,9 @@ async def user_info_cmd(_, message: Message):
                 # Not a current member / inaccessible / never admitted.
                 live_status = "not member or unavailable"
 
+            instant_flag = " ⚡" if pending.get("instant_approved") else ""
             lines.append(
-                f"• <b>{html.escape(str(title))}</b> (<code>{gid}</code>)\n"
+                f"• <b>{html.escape(str(title))}</b> (<code>{gid}</code>){instant_flag}\n"
                 f"  DB: <code>{html.escape(status)}</code> | Telegram: <code>{html.escape(live_status)}</code>"
             )
             if shown >= 25:
@@ -1068,6 +1151,18 @@ async def on_join_request(_, join_request):
         upsert=True,
     )
 
+    if group.get("instant_approval"):
+        try:
+            await bot.approve_chat_join_request(gid, uid)
+            await verification_pending.update_one(
+                {"group_id": gid, "user_id": uid},
+                {"$set": {"instant_approved": True, "instant_approved_at": datetime.now()}},
+            )
+        except Exception as e:
+            logger.warning("Instant approval failed for %s in %s: %s", uid, gid, e)
+        # status stays "pending": the user is in, but verification DMs/reminders
+        # keep going every VERIFICATION_REMINDER_INTERVAL_SECONDS until they verify.
+
     if not VERIFY_URL:
         logger.warning("VERIFY_URL is empty. Set VERIFY_URL or deploy on Render where RENDER_EXTERNAL_URL is available.")
         return
@@ -1136,7 +1231,13 @@ async def track_member_leave(_, update):
 
 @bot.on_message(filters.group & ~filters.service & ~filters.me)
 async def guard_unverified_group_member(_, message: Message):
-    """If another admin admits an unverified requester, mute them on first message and send a targeted verify prompt."""
+    """Guard unverified members who already have group access.
+
+    Normal flow: mute on first message (Telegram then blocks further sends).
+    Instant-approval groups: never muted, so every message is deleted here
+    individually for as long as they stay unverified. Either way, a one-time
+    verify-button prompt is posted in the group (and DM reminders repeat
+    separately)."""
     if not message.from_user or message.from_user.is_bot:
         return
     gid = int(message.chat.id)
@@ -1179,8 +1280,19 @@ async def guard_unverified_group_member(_, message: Message):
     if status in VERIFIED_PENDING_STATUSES or status.startswith("banned") or status.startswith("auto_banned"):
         return
 
-    muted = await mute_unverified_member(gid, uid)
-    if muted:
+    instant = bool(group.get("instant_approval"))
+    if instant:
+        # Instant-approval groups never restrict the member (that's the whole
+        # point of "instant" — no mute, full access right away). But every
+        # message they send before verifying still gets deleted, every single
+        # time, since there's no Telegram-side restriction doing that for us.
+        muted = False
+        should_delete = True
+    else:
+        muted = await mute_unverified_member(gid, uid)
+        should_delete = muted
+
+    if should_delete:
         try:
             await message.delete()
         except Exception as e:
@@ -1195,7 +1307,10 @@ async def guard_unverified_group_member(_, message: Message):
         }},
     )
 
-    # Avoid spamming the group if the handler sees more than one update before the mute takes effect.
+    # The group prompt message itself is only posted once per verification cycle
+    # (claimed here) to avoid flooding the chat — but should_delete above still
+    # fires on every single message from this user for as long as they stay
+    # unverified, instant-approval or not.
     claim = await verification_pending.update_one(
         {"_id": pending["_id"], "group_verify_prompt_sent": {"$ne": True}},
         {"$set": {"group_verify_prompt_sent": True, "group_verify_prompt_sent_at": now}},
@@ -1209,10 +1324,15 @@ async def guard_unverified_group_member(_, message: Message):
         return
     name = html.escape(message.from_user.first_name or "User")
     user_mention = f'<a href="tg://user?id={uid}">{name}</a>'
-    prompt_msg = await message.reply_text(
-        f"🔐 <b>Verification Required for {user_mention}</b>\n\n"
+    body = (
+        "Your messages won't be shown here until you verify.\n"
+        "Tap the button below to continue in private chat."
+        if instant else
         "You must complete verification before you can send messages in this group.\n"
-        "Tap the button below to continue in private chat.",
+        "Tap the button below to continue in private chat."
+    )
+    prompt_msg = await message.reply_text(
+        f"🔐 <b>Verification Required for {user_mention}</b>\n\n{body}",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Verify in Private Chat", url=deep_link)
         ]]),
