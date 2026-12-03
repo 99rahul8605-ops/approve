@@ -1151,6 +1151,23 @@ async def on_join_request(_, join_request):
         upsert=True,
     )
 
+    # IMPORTANT: send the verification DM BEFORE approving the join request.
+    # Telegram's temporary "join request chat" (join_request.user_chat_id) —
+    # which lets the bot DM a user who has never started it — is only valid
+    # while the join request is still unresolved. Approving first closes that
+    # window immediately, so the DM would silently fail for any user who
+    # hasn't already messaged the bot. Sending first, approving after, keeps
+    # the window open for the DM.
+    if VERIFY_URL:
+        name = join_request.chat.title or group.get("title") or "this group"
+        sent = await send_join_verification_dm(join_request, name, gid)
+        await verification_pending.update_one(
+            {"group_id": gid, "user_id": uid},
+            {"$set": {"dm_sent": bool(sent), "dm_attempted_at": datetime.now()}},
+        )
+    else:
+        logger.warning("VERIFY_URL is empty. Set VERIFY_URL or deploy on Render where RENDER_EXTERNAL_URL is available.")
+
     if group.get("instant_approval"):
         try:
             await bot.approve_chat_join_request(gid, uid)
@@ -1162,17 +1179,6 @@ async def on_join_request(_, join_request):
             logger.warning("Instant approval failed for %s in %s: %s", uid, gid, e)
         # status stays "pending": the user is in, but verification DMs/reminders
         # keep going every VERIFICATION_REMINDER_INTERVAL_SECONDS until they verify.
-
-    if not VERIFY_URL:
-        logger.warning("VERIFY_URL is empty. Set VERIFY_URL or deploy on Render where RENDER_EXTERNAL_URL is available.")
-        return
-
-    name = join_request.chat.title or group.get("title") or "this group"
-    sent = await send_join_verification_dm(join_request, name, gid)
-    await verification_pending.update_one(
-        {"group_id": gid, "user_id": uid},
-        {"$set": {"dm_sent": bool(sent), "dm_attempted_at": datetime.now()}},
-    )
 
 
 @bot.on_chat_member_updated()
